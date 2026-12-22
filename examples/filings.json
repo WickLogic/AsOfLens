@@ -1,0 +1,28 @@
+{
+  "announcements": [
+    {
+      "source": "example",
+      "source_record_id": "annual",
+      "published_at": "2026-04-16T16:00:00+08:00",
+      "symbol": "999001.SH",
+      "announcement_id": "annual",
+      "title": "模拟公司 2025 年年度报告",
+      "url": "https://example.invalid/annual.pdf",
+      "pages": "1-3"
+    }
+  ],
+  "reports": [
+    {
+      "source": "example",
+      "source_record_id": "annual",
+      "published_at": "2026-04-16T16:00:00+08:00",
+      "symbol": "999001.SH",
+      "report_date": "2025-12-31",
+      "statement": "income",
+      "metric": "revenue",
+      "value": "1100.00",
+      "prior_year": "1000.00",
+      "announcement_id": "annual"
+    }
+  ]
+}
