@@ -243,6 +243,56 @@ def test_universe_symbols_and_dedup(engine):
     assert engine.ingest({"bars": [r, variant]})["skipped"] == 1
 
 
+def test_full_market_batch_and_price_snapshot(engine):
+    base = sample()["bars"][0]
+    rows = [dict(base, symbol=f"{600000 + n:06d}.SH", source_record_id=f"bar/{n}") for n in range(800)]
+    first = engine.ingest({"bars": rows})
+    assert first == {"batch_id": first["batch_id"], "inserted": 800, "skipped": 0}
+    assert engine.ingest({"bars": rows})["skipped"] == 800
+
+    trade_date = base["trade_date"]
+    assert len(engine.price_snapshot(trade_date)) == 800
+    selected = engine.price_snapshot(trade_date, symbols=["600000.SH", "600001.SH"])
+    assert set(selected.symbol) == {"600000.SH", "600001.SH"}
+    assert engine.price_snapshot(trade_date, symbols=[]).empty
+
+    revision = dict(
+        rows[0],
+        open="110.000000",
+        high="112.000000",
+        low="109.000000",
+        close="111.000000",
+        source_record_id="bar/0/revised",
+        published_at="2025-12-16 18:00",
+    )
+    engine.ingest({"bars": [revision]})
+    before = engine.price_snapshot(trade_date, as_of=trade_date, symbols=["600000.SH"])
+    after = engine.price_snapshot(trade_date, as_of="2025-12-16 18:00", symbols=["600000.SH"])
+    assert before.close.iloc[0] == D(base["close"])
+    assert after.close.iloc[0] == D("111.000000")
+
+
+def test_report_snapshot_is_cross_sectional(engine):
+    base = sample()["reports"][0]
+    rows = [
+        base,
+        dict(base, symbol="999002.SH", source_record_id="report/other-company"),
+    ]
+    engine.ingest({"reports": rows})
+    snap = engine.report_snapshot(
+        base["report_date"],
+        as_of="2027-01-01",
+        statement=base["statement"],
+    )
+    assert set(snap.symbol) == {CODE, "999002.SH"}
+    assert engine.report_snapshot(
+        base["report_date"],
+        as_of="2027-01-01",
+        statement=base["statement"],
+        symbols="999002.SH",
+    ).symbol.tolist() == ["999002.SH"]
+
+
 def test_cli_and_audit_detect_missing_or_altered_files(tmp_path, capsys):
     home = tmp_path / "data"
     args = ["--home", str(home)]

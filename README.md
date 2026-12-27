@@ -31,6 +31,9 @@ python -m asoflens --home data/demo snapshot 999001.SH --as-of "2026-04-16 21:00
 python -m pytest -q
 ```
 
+只运行本地安装包时可使用 `python -m pip install .`。仓库开发使用 [uv](https://docs.astral.sh/uv/)，
+具体命令和锁文件流程见[贡献指南](CONTRIBUTING.md)。
+
 首次运行生成 358 条模拟记录。原样重复运行会跳过全部记录。股票 `999001.SH`、指数 `999300.SH`、金额、披露事件和 `example.invalid` 链接均用于演示。交易日历只按周一至周五生成。请把真实研究数据放在另一个目录。
 
 安装后也可以直接使用 `asoflens --help` 查看命令。
@@ -82,6 +85,22 @@ with DataEngine("data/demo") as db:
 - `prices(..., adjust="forward")` 以区间内最后一根可见日线的因子为锚，`backward` 以第一根为锚。价格乘当日因子再除以锚点因子。日线缺因子时会报错。按区间归一的结果不适合直接拼接。
 - `coverage` 区分未知日历、开市无行情、闭市有行情。停牌和未上市都可能表现为缺行情。`event_returns` 处理盘外公告，默认 1、5、20 个交易日。状态包括 `ok`、`pending`、`missing_bar`、`unknown_calendar`。缺数据不会顺延，也不会把缺失填成零。
 - 同一个数据集存在多个来源时，请显式选源。命令行可传 `--price-source demo` 和 `--calendar-source demo`，快照也可指定 `--report-source`、`--announcement-source` 和 `--sentiment-source`。
+
+### 全市场截面
+
+```python
+with DataEngine("data/research") as db:
+    bars = db.price_snapshot("2026-04-27")
+    selected = db.price_snapshot(
+        "2026-04-27", as_of="2026-04-28", symbols=["600519.SH", "000001.SZ"]
+    )
+    reports = db.report_snapshot("2025-12-31", as_of="2026-04-30", statement="income")
+```
+
+`price_snapshot` 默认以交易日结束为历史截止时间，`report_snapshot` 默认以当前时间判断可见版本。
+两者都返回 pandas 表；不传 `symbols` 时查询全部已有证券，结果沿用来源、公开时间、入库批次和版本字段。
+这不是“当前市场清单”：若要排除当时未上市、已退市或缺少行情的证券，应结合 `universe` 和数据覆盖率判断。
+同一截面包含多个来源时必须显式传入 `source`，引擎不会静默混合。
 
 ### 两种历史视角
 
