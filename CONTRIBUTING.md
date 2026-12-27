@@ -4,17 +4,22 @@
 
 ## 本地开发
 
-1. 在 GitHub 上 Fork 仓库并克隆到本地。使用 Python 3.11 或更高版本，在虚拟环境里安装依赖。
+1. 在 GitHub 上 Fork 仓库并克隆到本地。安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，
+   使用仓库固定的开发 Python 版本并建立环境。
 2. 从 `main` 新建分支。尽量让一次拉取请求只解决一个问题。
 3. 在仓库根目录运行以下命令。测试不需要密钥，也不会向 FTShare 发送请求。
 
 ```sh
-python -m pip install -e ".[test]" ruff
-python -m pytest -q
-ruff check asoflens tests
-ruff format --check asoflens tests
-python -m asoflens --home data/demo demo
+uv sync --locked
+uv run --no-sync pytest -q
+uv run --no-sync ruff check asoflens tests
+uv run --no-sync ruff format --check asoflens tests
+uv run --no-sync asoflens --home data/demo demo
 ```
+
+`uv.lock` 是开发和 CI 的唯一依赖锁。依赖声明变化后运行 `uv lock` 更新锁文件，并在提交前运行
+`uv lock --check`。不要提交 `.venv`。仍可使用 `pip install -e ".[test]"` 运行测试，但它只用于兼容
+已有环境，不是贡献者的标准流程。
 
 ## 财务数据和时间
 
