@@ -78,6 +78,24 @@ class DataEngine(Store):
             params.append(statement)
         return self._snapshot("reports", where, params, as_of=as_of, mode=mode, source=source)
 
+    def report_snapshot(
+        self,
+        report_date,
+        as_of=None,
+        *,
+        mode="public",
+        source=None,
+        statement=None,
+        symbols=None,
+    ):
+        """Return one report-period cross-section, optionally restricted to selected symbols."""
+        where, params = "report_date=?", [day(report_date)]
+        if statement:
+            where += " AND statement=?"
+            params.append(statement)
+        where, params = self._symbol_filter(where, params, symbols)
+        return self._snapshot("reports", where, params, as_of=as_of, mode=mode, source=source)
+
     def announcements(self, code, as_of=None, *, mode="public", source=None):
         return self._snapshot(
             "announcements", "symbol=?", [symbol(code)], as_of=as_of, mode=mode, source=source
@@ -176,6 +194,40 @@ class DataEngine(Store):
                     for val, f in zip(df[col], df.factor)
                 ]
         return df
+
+    def price_snapshot(
+        self,
+        trade_date,
+        *,
+        as_of=None,
+        asset="stock",
+        mode="public",
+        source=None,
+        symbols=None,
+    ):
+        """Return the PIT price cross-section for a trading day."""
+        d = day(trade_date)
+        cutoff = d if as_of is None else as_of
+        where, params = "asset=? AND trade_date=?", [asset, d]
+        if asset not in {"stock", "index"}:
+            raise DataError("asset 须为 stock 或 index")
+        where, params = self._symbol_filter(where, params, symbols)
+        return self._snapshot("bars", where, params, as_of=cutoff, mode=mode, source=source)
+
+    @staticmethod
+    def _symbol_filter(where, params, symbols):
+        if symbols is None:
+            return where, params
+        if isinstance(symbols, str):
+            symbols = [symbols]
+        try:
+            codes = list(dict.fromkeys(symbol(code) for code in symbols))
+        except TypeError as exc:
+            raise DataError("symbols 须为证券代码序列") from exc
+        if not codes:
+            return where + " AND 1=0", params
+        marks = ", ".join("?" for _ in codes)
+        return where + f" AND symbol IN ({marks})", [*params, *codes]
 
     @_consistent
     def snapshot(

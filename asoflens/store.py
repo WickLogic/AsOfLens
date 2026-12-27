@@ -77,6 +77,11 @@ def check_balance(db, fresh):
                 raise DataError(f"{sym} {period} 资产负债表不平衡")
 
 
+def chunks(items, size=400):
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 class Store:
     def __init__(self, home="data"):
         self.home = Path(home).resolve()
@@ -166,7 +171,6 @@ class Store:
         log = self.log
         if self._reading:
             raise DataError("读取快照期间不能写入")
-        self.refresh()
         log.execute("BEGIN IMMEDIATE")
         try:
             started = now()
@@ -181,6 +185,7 @@ class Store:
                 pos = None
                 if kind not in KEYS or not isinstance(items, list):
                     raise DataError("数据集名称或记录列表无效")
+                candidates = []
                 for pos, item in enumerate(items, 1):
                     with localcontext() as ctx:
                         ctx.prec = 40
@@ -195,30 +200,35 @@ class Store:
                         for k, v in r.items()
                     }
                     fp = hashlib.sha256(encode(canonical).encode()).hexdigest()
-                    old = log.execute(
-                        """SELECT fingerprint FROM revisions
-                        WHERE dataset=? AND identity=? AND published=?""",
-                        (kind, key, pub),
-                    ).fetchone()
+                    candidates.append((pos, key, pub, fp, dict(r, batch_id=run, ingested_at=started)))
+                identities = sorted({key for _, key, _, _, _ in candidates})
+                revisions = {}
+                versions = {}
+                for group in chunks(identities):
+                    marks = ", ".join("?" for _ in group)
+                    rows = log.execute(
+                        f"""SELECT identity, published, fingerprint, version FROM revisions
+                        WHERE dataset=? AND identity IN ({marks})""",
+                        [kind, *group],
+                    )
+                    for identity, published, fingerprint, version in rows:
+                        revisions[(identity, published)] = fingerprint
+                        versions[identity] = max(version, versions.get(identity, 0))
+                pending = []
+                for pos, key, pub, fp, row in candidates:
+                    old = revisions.get((key, pub))
                     if old:
-                        if old[0] != fp:
+                        if old != fp:
                             raise DataError("同一来源同一公开时刻有冲突，请核对原文或给出更正公开时间")
                         skipped += 1
                         continue
-                    version = (
-                        1
-                        + log.execute(
-                            """SELECT count(*) FROM revisions
-                        WHERE dataset=? AND identity=?""",
-                            (kind, key),
-                        ).fetchone()[0]
-                    )
-                    log.execute(
-                        "INSERT INTO revisions VALUES (?,?,?,?,?,?)", (kind, key, pub, fp, version, run)
-                    )
-                    new.setdefault(kind, []).append(
-                        dict(r, batch_id=run, version=version, ingested_at=started)
-                    )
+                    version = versions.get(key, 0) + 1
+                    revisions[(key, pub)] = fp
+                    versions[key] = version
+                    pending.append((kind, key, pub, fp, version, run))
+                    new.setdefault(kind, []).append(dict(row, version=version))
+                if pending:
+                    log.executemany("INSERT INTO revisions VALUES (?,?,?,?,?,?)", pending)
             pos = None
             if new:
                 dest = self.home / "raw" / (run + ".json")
@@ -259,7 +269,8 @@ class Store:
             if isinstance(exc, (ValueError, TypeError, OverflowError)):
                 raise DataError(f"{kind} 第 {pos or '-'} 行 / {exc}") from exc
             raise
-        self.refresh()
+        if new:
+            self._generation = None
         return {"batch_id": run, "inserted": inserted, "skipped": skipped}
 
     def load(self, path):
