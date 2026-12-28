@@ -15,7 +15,11 @@ import pyarrow.parquet as pq
 from ..core import UTC, DataError
 from ..datasets.model import KEYS, SCHEMAS, normalize
 
+SCHEMA_VERSION = 2
 DDL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+ key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ingestion_runs (
  batch_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,
  status TEXT NOT NULL, inserted INTEGER NOT NULL DEFAULT 0,
@@ -25,7 +29,7 @@ CREATE TABLE IF NOT EXISTS quality_issues (
  batch_id TEXT NOT NULL, dataset TEXT, row_number INTEGER, message TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS parts (
- dataset TEXT, batch_id TEXT, rows INTEGER, checksum TEXT,
+ dataset TEXT, batch_id TEXT, rows INTEGER, checksum TEXT, schema_version INTEGER NOT NULL,
  PRIMARY KEY (dataset, batch_id)
 );
 CREATE TABLE IF NOT EXISTS raw_checksums (
@@ -33,8 +37,9 @@ CREATE TABLE IF NOT EXISTS raw_checksums (
 );
 CREATE TABLE IF NOT EXISTS revisions (
  dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
- version INTEGER, batch_id TEXT,
- PRIMARY KEY (dataset, identity, published)
+ version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
+ PRIMARY KEY (dataset, identity, version),
+ UNIQUE (dataset, identity, published, fingerprint)
 );
 """
 
@@ -60,9 +65,10 @@ def check_balance(db, fresh):
     for source, sym, period in affected:
         history = db.execute(
             """
-            SELECT published_at, metric, value FROM reports
+            SELECT COALESCE(effective_at, published_at) AS visible_at, metric, value
+            FROM reports
             WHERE statement='balance' AND source=? AND symbol=? AND report_date=?
-            ORDER BY published_at
+            ORDER BY visible_at, version
         """,
             [source, sym, period],
         ).fetchall()
@@ -90,6 +96,11 @@ class Store:
         self.log = sqlite3.connect(self.home / "catalog.sqlite", timeout=15, isolation_level=None)
         self.log.row_factory = sqlite3.Row
         self.log.executescript(DDL)
+        try:
+            self._migrate_catalog()
+        except Exception:
+            self.log.close()
+            raise
         self.db = duckdb.connect(":memory:")
         self.db.execute("SET TimeZone='UTC'")
         for kind, schema in SCHEMAS.items():
@@ -97,6 +108,70 @@ class Store:
         self._generation = None
         # Lazy binding keeps audit() usable even when a Parquet file is missing.
         self._reading = False
+
+    @property
+    def schema_version(self):
+        return int(
+            self.log.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+        )
+
+    def _columns(self, table):
+        return {row["name"] for row in self.log.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate_catalog(self):
+        version_row = self.log.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone()
+        legacy = "schema_version" not in self._columns("parts") or "effective_at" not in self._columns(
+            "revisions"
+        )
+        version = int(version_row[0]) if version_row else (1 if legacy else SCHEMA_VERSION)
+        if version > SCHEMA_VERSION:
+            raise DataError(f"目录库版本 {version} 新于当前支持版本 {SCHEMA_VERSION}")
+        if version < 1:
+            raise DataError(f"目录库版本 {version} 无效")
+        if legacy and version != 1:
+            raise DataError("目录库版本号与表结构不一致")
+        if version == 1:
+            self.log.execute("BEGIN IMMEDIATE")
+            try:
+                if "schema_version" not in self._columns("parts"):
+                    self.log.execute("ALTER TABLE parts ADD COLUMN schema_version INTEGER")
+                    self.log.execute("UPDATE parts SET schema_version=1")
+                if "effective_at" not in self._columns("revisions"):
+                    self.log.execute("ALTER TABLE revisions RENAME TO revisions_v1")
+                    self.log.execute(
+                        """
+                        CREATE TABLE revisions (
+                         dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
+                         version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
+                         PRIMARY KEY (dataset, identity, version),
+                         UNIQUE (dataset, identity, published, fingerprint)
+                        )
+                        """
+                    )
+                    self.log.execute(
+                        """
+                        INSERT INTO revisions
+                            (dataset, identity, published, fingerprint, version, batch_id, effective_at)
+                        SELECT dataset, identity, published, fingerprint, version, batch_id, published
+                        FROM revisions_v1
+                        """
+                    )
+                    self.log.execute("DROP TABLE revisions_v1")
+                self.log.execute(
+                    "INSERT INTO schema_meta VALUES ('schema_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(SCHEMA_VERSION),),
+                )
+                self.log.commit()
+            except Exception:
+                self.log.rollback()
+                raise
+        elif version_row is None:
+            self.log.execute(
+                "INSERT INTO schema_meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+            )
 
     def __enter__(self):
         return self
@@ -114,7 +189,13 @@ class Store:
     def _mount(self, kind, files):
         if files:
             # No directory glob: files abandoned by a crashed writer never become visible.
-            self.db.read_parquet([str(p) for p in files]).create_view(kind, replace=True)
+            self.db.read_parquet([str(p) for p in files], union_by_name=True).create_view(
+                "_raw_" + kind, replace=True
+            )
+            self.db.execute(
+                f"CREATE OR REPLACE VIEW {kind} AS "
+                f"SELECT * FROM _empty_{kind} UNION ALL BY NAME SELECT * FROM _raw_{kind}"
+            )
         else:
             self.db.execute(f"CREATE OR REPLACE VIEW {kind} AS FROM _empty_{kind}")
 
@@ -165,7 +246,7 @@ class Store:
             raise
 
     def ingest(self, batch: dict, label="local", *, raw=None):
-        """Import one all-or-nothing bundle. Revisions require a distinct publication time."""
+        """Import one all-or-nothing bundle and append changed editions."""
         run = uuid.uuid4().hex
         kind = pos = None
         files = []
@@ -199,11 +280,13 @@ class Store:
                         if isinstance(v, Decimal)
                         else v
                         for k, v in r.items()
+                        if not (kind == "reports" and k == "estimated_published_at" and v is None)
                     }
                     fp = hashlib.sha256(encode(canonical).encode()).hexdigest()
                     candidates.append((pos, key, pub, fp, dict(r, batch_id=run, ingested_at=started)))
                 identities = sorted({key for _, key, _, _, _ in candidates})
-                revisions = {}
+                fingerprints = set()
+                revised = set()
                 versions = {}
                 for group in chunks(identities):
                     marks = ", ".join("?" for _ in group)
@@ -213,23 +296,26 @@ class Store:
                         [kind, *group],
                     )
                     for identity, published, fingerprint, version in rows:
-                        revisions[(identity, published)] = fingerprint
+                        fingerprints.add((identity, published, fingerprint))
+                        revised.add((identity, published))
                         versions[identity] = max(version, versions.get(identity, 0))
                 pending = []
                 for pos, key, pub, fp, row in candidates:
-                    old = revisions.get((key, pub))
-                    if old:
-                        if old != fp:
-                            raise DataError("同一来源同一公开时刻有冲突，请核对原文或给出更正公开时间")
+                    if (key, pub, fp) in fingerprints:
                         skipped += 1
                         continue
                     version = versions.get(key, 0) + 1
-                    revisions[(key, pub)] = fp
                     versions[key] = version
-                    pending.append((kind, key, pub, fp, version, run))
+                    effective = started if (key, pub) in revised else row["published_at"]
+                    row["effective_at"] = effective
+                    if effective > row["available_at"]:
+                        row["available_at"] = effective
+                    fingerprints.add((key, pub, fp))
+                    revised.add((key, pub))
+                    pending.append((kind, key, pub, fp, version, run, effective.isoformat()))
                     new.setdefault(kind, []).append(dict(row, version=version))
                 if pending:
-                    log.executemany("INSERT INTO revisions VALUES (?,?,?,?,?,?)", pending)
+                    log.executemany("INSERT INTO revisions VALUES (?,?,?,?,?,?,?)", pending)
             pos = None
             if new:
                 dest = self.home / "raw" / (run + ".json")
@@ -244,7 +330,10 @@ class Store:
                 pq.write_table(
                     pa.Table.from_pylist(rows, schema=SCHEMAS[kind]), path, compression="zstd"
                 )
-                log.execute("INSERT INTO parts VALUES (?,?,?,?)", (kind, run, len(rows), checksum(path)))
+                log.execute(
+                    "INSERT INTO parts VALUES (?,?,?,?,?)",
+                    (kind, run, len(rows), checksum(path), SCHEMA_VERSION),
+                )
             if new.get("reports"):
                 kind = "reports"
                 paths = [
@@ -299,7 +388,8 @@ class Store:
         errors, counts = [], {}
         checked = set()
         for kind, run, count, sha, raw_sha in self.log.execute("""
-                SELECT p.*, r.checksum FROM parts p LEFT JOIN raw_checksums r USING(batch_id)"""):
+                SELECT p.dataset, p.batch_id, p.rows, p.checksum, r.checksum
+                FROM parts p LEFT JOIN raw_checksums r USING(batch_id)"""):
             path = self._path(kind, run)
             counts[kind] = counts.get(kind, 0) + count
             if not path.is_file() or checksum(path) != sha:

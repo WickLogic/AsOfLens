@@ -1,12 +1,17 @@
 import csv
+import hashlib
 import json
+import sqlite3
 from decimal import Decimal
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from asoflens import DataEngine, DataError, symbol
 from asoflens.cli import main
+from asoflens.datasets.model import SCHEMAS, normalize
 from asoflens.demo import replay, sample
 from asoflens.model import day, instant
 from asoflens.research import summarize
@@ -150,15 +155,183 @@ def test_json_load_and_unknown_stock(engine, tmp_path):
     assert success["inserted"] == 1
 
 
-def test_batch_rejection_and_retry(engine):
+def test_changed_edition_is_appended_at_observation(engine, monkeypatch):
     original, other = sample()["reports"][:2]
+    original = dict(original, estimated_published_at="2025-10-31 00:00")
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-04 12:00"))
     engine.ingest({"reports": [original]})
-    with pytest.raises(DataError, match="冲突"):
-        engine.ingest({"reports": [other, dict(original, value=1)]})
-    assert engine.audit()["rows"] == {"reports": 1}
-    assert engine.log.execute("SELECT row_number FROM quality_issues").fetchone()[0] == 2
-    assert engine.ingest({"reports": [other]})["inserted"] == 1
-    assert engine.audit()["rejected"] == 1
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-05 09:00"))
+    correction = dict(original, value="100")
+    result = engine.ingest({"reports": [other, correction]})
+
+    assert result["inserted"] == 2
+    before = engine.financials(CODE, "2025-11-05 08:59")
+    after = engine.financials(CODE, "2025-11-05 09:00")
+    metric = original["metric"]
+    assert before[before.metric == metric].value.iloc[0] == D(original["value"])
+    latest = after[after.metric == metric].iloc[0]
+    assert latest.value == D("100")
+    assert latest.version == 2
+    assert latest.published_at == instant(original["published_at"], cutoff=False)
+    assert latest.effective_at == instant("2025-11-05 09:00")
+    estimated_before = engine.financials(CODE, "2025-11-05 08:59", time_basis="estimated")
+    estimated_after = engine.financials(CODE, "2025-11-05 09:00", time_basis="estimated")
+    assert estimated_before[estimated_before.metric == metric].value.iloc[0] == D(original["value"])
+    assert estimated_after[estimated_after.metric == metric].value.iloc[0] == D("100")
+    assert engine.audit() == {
+        "rows": {"reports": 3},
+        "errors": [],
+        "rejected": 0,
+    }
+
+
+def test_bar_correction_does_not_reject_overlap(engine, monkeypatch):
+    bar = sample()["bars"][0]
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-12-15 16:00"))
+    engine.ingest({"bars": [bar]})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-12-16 09:00"))
+    correction = dict(bar, close="96")
+    result = engine.ingest({"bars": [correction]})
+
+    assert result["inserted"] == 1
+    before = engine.prices(CODE, bar["trade_date"], bar["trade_date"], as_of="2025-12-16 08:59")
+    after = engine.prices(CODE, bar["trade_date"], bar["trade_date"], as_of="2025-12-16 09:00")
+    assert before.close.iloc[0] == D(bar["close"])
+    assert after.close.iloc[0] == D("96.000000")
+    assert after.version.iloc[0] == 2
+
+
+def test_report_estimated_time_is_explicit(engine):
+    report = dict(
+        sample()["reports"][0],
+        published_at="2025-11-20 09:00",
+        estimated_published_at="2025-11-01 00:00",
+    )
+    engine.ingest({"reports": [report]})
+
+    assert engine.financials(CODE, "2025-11-10").empty
+    estimated = engine.financials(CODE, "2025-11-10", time_basis="estimated")
+    assert estimated.value.iloc[0] == D(report["value"])
+    assert engine.financials(CODE, "2025-11-20 09:00").value.iloc[0] == D(report["value"])
+    snapshot = engine.report_snapshot(
+        report["report_date"],
+        "2025-11-10",
+        time_basis="estimated",
+    )
+    assert snapshot.symbol.tolist() == [CODE]
+    with pytest.raises(DataError, match="time_basis"):
+        engine.financials(CODE, "2025-11-20", time_basis="unknown")
+
+
+def test_legacy_catalog_and_parquet_migrate_by_name(tmp_path):
+    home = tmp_path / "legacy"
+    home.mkdir()
+    report = sample()["reports"][0]
+    normalized = normalize("reports", report)
+    run = "legacy-run"
+    started = instant("2025-10-31 00:00")
+    path = home / "parquet" / "reports" / f"{run}.parquet"
+    path.parent.mkdir(parents=True)
+    record = dict(
+        normalized,
+        ingested_at=started,
+        batch_id=run,
+        version=1,
+    )
+    legacy_schema = pa.schema(
+        field
+        for field in SCHEMAS["reports"]
+        if field.name not in {"effective_at", "estimated_published_at"}
+    )
+    pq.write_table(pa.Table.from_pylist([record], schema=legacy_schema), path)
+    raw = home / "raw" / f"{run}.json"
+    raw.parent.mkdir()
+    raw.write_text(json.dumps({"reports": [report]}, default=str), encoding="utf-8")
+    with path.open("rb") as file:
+        parquet_checksum = hashlib.file_digest(file, "sha256").hexdigest()
+    with raw.open("rb") as file:
+        raw_checksum = hashlib.file_digest(file, "sha256").hexdigest()
+    canonical = {
+        key: format(value, f".{SCHEMAS['reports'].field(key).type.scale}f")
+        if isinstance(value, Decimal)
+        else value
+        for key, value in normalized.items()
+        if not (key == "estimated_published_at" and value is None)
+    }
+    encoded = json.dumps(
+        canonical,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        allow_nan=False,
+    )
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+    with sqlite3.connect(home / "catalog.sqlite") as log:
+        log.executescript(
+            """
+            CREATE TABLE ingestion_runs (
+             batch_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,
+             status TEXT NOT NULL, inserted INTEGER NOT NULL DEFAULT 0,
+             skipped INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL
+            );
+            CREATE TABLE quality_issues (
+             batch_id TEXT NOT NULL, dataset TEXT, row_number INTEGER, message TEXT NOT NULL
+            );
+            CREATE TABLE parts (
+             dataset TEXT, batch_id TEXT, rows INTEGER, checksum TEXT,
+             PRIMARY KEY (dataset, batch_id)
+            );
+            CREATE TABLE raw_checksums (batch_id TEXT PRIMARY KEY, checksum TEXT NOT NULL);
+            CREATE TABLE revisions (
+             dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
+             version INTEGER, batch_id TEXT,
+             PRIMARY KEY (dataset, identity, published)
+            );
+            """
+        )
+        identity = json.dumps(
+            [
+                record["source"],
+                *(record[key] for key in ("symbol", "report_date", "statement", "metric")),
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+            allow_nan=False,
+        )
+        log.execute(
+            "INSERT INTO ingestion_runs VALUES (?,?,?,?,?,?,?)",
+            (run, started.isoformat(), started.isoformat(), "committed", 1, 0, "legacy"),
+        )
+        log.execute(
+            "INSERT INTO parts VALUES (?,?,?,?)",
+            ("reports", run, 1, parquet_checksum),
+        )
+        log.execute("INSERT INTO raw_checksums VALUES (?,?)", (run, raw_checksum))
+        log.execute(
+            "INSERT INTO revisions VALUES (?,?,?,?,?,?)",
+            (
+                "reports",
+                identity,
+                record["published_at"].isoformat(),
+                fingerprint,
+                1,
+                run,
+            ),
+        )
+
+    with DataEngine(home) as migrated:
+        assert migrated.schema_version == 2
+        assert migrated.financials(CODE, "2025-10-31").value.iloc[0] == D(report["value"])
+        assert migrated.log.execute("SELECT schema_version FROM parts").fetchone()[0] == 1
+        assert migrated.log.execute("SELECT effective_at FROM revisions").fetchone()[0]
+        assert migrated.ingest({"reports": [report]})["skipped"] == 1
+
+
+def test_newer_catalog_is_rejected(engine):
+    engine.log.execute("UPDATE schema_meta SET value='999' WHERE key='schema_version'")
+    with pytest.raises(DataError, match="新于"):
+        DataEngine(engine.home)
 
 
 def test_balance_break_rolls_back_files_and_reader(engine):

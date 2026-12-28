@@ -49,6 +49,11 @@ def parser():
             cmd.add_argument("--overlap", type=int, default=5, help="额外回看自然日数")
         if name == "snapshot":
             cmd.add_argument("--report-source")
+            cmd.add_argument(
+                "--report-time-basis",
+                choices=["strict", "estimated"],
+                default="strict",
+            )
             cmd.add_argument("--announcement-source")
             cmd.add_argument("--sentiment-source")
         if name == "coverage":
@@ -123,6 +128,7 @@ def execute(engine, args):
             report_source=args.report_source,
             announcement_source=args.announcement_source,
             sentiment_source=args.sentiment_source,
+            report_time_basis=args.report_time_basis,
         )
     if args.cmd == "coverage":
         return engine.coverage(

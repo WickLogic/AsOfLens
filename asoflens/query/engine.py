@@ -41,14 +41,35 @@ def _consistent(method):
 
 
 class DataEngine(Store):
-    def _snapshot(self, kind, where, params, *, as_of=None, mode="public", source=None):
+    def _snapshot(
+        self,
+        kind,
+        where,
+        params,
+        *,
+        as_of=None,
+        mode="public",
+        source=None,
+        time_basis="strict",
+    ):
         """Select the latest eligible edition per key, never blend providers silently."""
         if mode not in ("public", "system"):
             raise DataError("mode 要求 public 或 system")
+        if time_basis not in {"strict", "estimated"}:
+            raise DataError("time_basis 要求 strict 或 estimated")
+        if kind != "reports" and time_basis != "strict":
+            raise DataError("估计时间只支持财务报表")
         self.refresh()
         cutoff = _limit(as_of)
         keys = ", ".join(KEYS[kind])
-        cond = "published_at <= ?"
+        visible_at = "COALESCE(effective_at, published_at)"
+        if time_basis == "estimated":
+            visible_at = (
+                "CASE WHEN effective_at > published_at THEN "
+                "GREATEST(effective_at, COALESCE(estimated_published_at, effective_at)) "
+                f"ELSE COALESCE(estimated_published_at, {visible_at}) END"
+            )
+        cond = f"{visible_at} <= ?"
         args = [*params, cutoff]
         if mode == "system":
             cond += " AND available_at <= ? AND committed_at <= ?"
@@ -61,7 +82,8 @@ class DataEngine(Store):
             SELECT * FROM {kind} JOIN _commits USING(batch_id)
             WHERE {where} AND {cond}
             QUALIFY row_number() OVER (
-                PARTITION BY source, {keys} ORDER BY published_at DESC
+                PARTITION BY source, {keys}
+                ORDER BY {visible_at} DESC, version DESC, ingested_at DESC
             )=1 ORDER BY {keys}
         """,
             args,
@@ -72,12 +94,29 @@ class DataEngine(Store):
             raise DataError(f"{kind} 有多个来源，请显式传入 source")
         return df
 
-    def financials(self, code, as_of=None, *, mode="public", source=None, statement=None):
+    def financials(
+        self,
+        code,
+        as_of=None,
+        *,
+        mode="public",
+        source=None,
+        statement=None,
+        time_basis="strict",
+    ):
         where, params = "symbol=?", [symbol(code)]
         if statement:
             where += " AND statement=?"
             params.append(statement)
-        return self._snapshot("reports", where, params, as_of=as_of, mode=mode, source=source)
+        return self._snapshot(
+            "reports",
+            where,
+            params,
+            as_of=as_of,
+            mode=mode,
+            source=source,
+            time_basis=time_basis,
+        )
 
     def report_snapshot(
         self,
@@ -88,6 +127,7 @@ class DataEngine(Store):
         source=None,
         statement=None,
         symbols=None,
+        time_basis="strict",
     ):
         """Return one report-period cross-section, optionally restricted to selected symbols."""
         where, params = "report_date=?", [day(report_date)]
@@ -95,7 +135,15 @@ class DataEngine(Store):
             where += " AND statement=?"
             params.append(statement)
         where, params = self._symbol_filter(where, params, symbols)
-        return self._snapshot("reports", where, params, as_of=as_of, mode=mode, source=source)
+        return self._snapshot(
+            "reports",
+            where,
+            params,
+            as_of=as_of,
+            mode=mode,
+            source=source,
+            time_basis=time_basis,
+        )
 
     def announcements(self, code, as_of=None, *, mode="public", source=None):
         return self._snapshot(
@@ -241,6 +289,7 @@ class DataEngine(Store):
         report_source=None,
         announcement_source=None,
         sentiment_source=None,
+        report_time_basis="strict",
     ):
         """Stock research view with dates, sources and batch IDs for every component."""
         sym, cut = symbol(code), _limit(as_of)
@@ -248,7 +297,9 @@ class DataEngine(Store):
             "bars", "symbol=? AND asset='stock'", [sym], as_of=cut, mode=mode, source=price_source
         )
         filings = self.announcements(sym, cut, mode=mode, source=announcement_source)
-        reports = self.financials(sym, cut, mode=mode, source=report_source)
+        reports = self.financials(
+            sym, cut, mode=mode, source=report_source, time_basis=report_time_basis
+        )
         news = self.sentiment(sym, cut, mode=mode, source=sentiment_source)
         latest = reports[reports.report_date == reports.report_date.max()] if len(reports) else reports
         metrics = latest.to_dict("records")
@@ -258,6 +309,7 @@ class DataEngine(Store):
             "symbol": sym,
             "as_of": cut.astimezone(CN),
             "mode": mode,
+            "report_time_basis": report_time_basis,
             "price": bars.iloc[-1].to_dict() if len(bars) else None,
             "report_date": latest.report_date.iloc[0] if len(latest) else None,
             "metrics": metrics,

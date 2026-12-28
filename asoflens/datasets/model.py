@@ -33,6 +33,7 @@ FIELDS = {
         "value": MONEY,
         "prior_year": MONEY,
         "announcement_id": TEXT,
+        "estimated_published_at": TS,
     },
     "announcements": {
         "symbol": TEXT,
@@ -65,6 +66,7 @@ META = {
     "source": TEXT,
     "source_record_id": TEXT,
     "published_at": TS,
+    "effective_at": TS,
     "available_at": TS,
     "ingested_at": TS,
     "batch_id": TEXT,
@@ -79,6 +81,7 @@ METRICS = {
 OPTIONAL = {
     "prior_year",
     "delisted",
+    "estimated_published_at",
     "available_at",
     "volume",
     "volume_unit",
@@ -162,6 +165,9 @@ def normalize(kind: str, item: dict) -> dict:
             raise DataError("非标准报告期末")
         if pub.astimezone(CN).date() < d:
             raise DataError("财务报表早于所属期末")
+        estimated = r["estimated_published_at"]
+        if estimated and estimated.astimezone(CN).date() < d:
+            raise DataError("估计公开时间早于所属期末")
         if r["metric"] not in METRICS.get(r["statement"], set()):
             raise DataError("未知报表指标")
     if kind == "adjust_factors" and (r["factor"] <= 0 or pub.astimezone(CN).date() < r["trade_date"]):
