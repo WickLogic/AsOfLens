@@ -9,9 +9,9 @@ from pathlib import Path
 
 import duckdb
 
-from .demo import replay, sample
-from .engine import DataEngine
-from .ftshare import sync, sync_sentiment
+from .datasets.demo import replay, sample
+from .query.engine import DataEngine
+from .sources.ftshare import sync, sync_sentiment
 
 
 def parser():

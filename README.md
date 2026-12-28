@@ -121,7 +121,7 @@ python -m asoflens --home data/example load examples/filings.json
 python -m asoflens --home data/example snapshot 999001.SH --as-of "2026-04-24 20:00"
 ```
 
-文件是 UTF-8 JSON 对象，键为数据集名，值为记录数组。可把多张表放在同一批次。见[模拟财报样本](examples/filings.json)和[字段、类型与业务键](asoflens/model.py)。每条记录都需要 `source`、`source_record_id`、`published_at`，可选 `available_at` 默认为披露时间。证券代码须带市场，支持 `600519.SH`、`SH600519`、`600519.XSHG` 等格式。金额建议用十进制字符串。
+文件是 UTF-8 JSON 对象，键为数据集名，值为记录数组。可把多张表放在同一批次。见[模拟财报样本](examples/filings.json)和[字段、类型与业务键](asoflens/datasets/model.py)。每条记录都需要 `source`、`source_record_id`、`published_at`，可选 `available_at` 默认为披露时间。证券代码须带市场，支持 `600519.SH`、`SH600519`、`600519.XSHG` 等格式。金额建议用十进制字符串。
 
 | 数据集 | 字段和约定 |
 | --- | --- |

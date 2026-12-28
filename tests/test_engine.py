@@ -15,6 +15,30 @@ CODE = "999001.SH"
 D = Decimal
 
 
+def test_package_layout_and_legacy_modules_are_compatible():
+    import asoflens.demo as legacy_demo
+    import asoflens.engine as legacy_engine
+    import asoflens.ftshare as legacy_ftshare
+    import asoflens.model as legacy_model
+    import asoflens.research as legacy_research
+    import asoflens.store as legacy_store
+    from asoflens.core import DataError as CoreDataError
+    from asoflens.datasets import demo, model
+    from asoflens.query import DataEngine as QueryDataEngine
+    from asoflens.query import engine, research
+    from asoflens.sources.ftshare import api as ftshare
+    from asoflens.storage import store
+
+    assert QueryDataEngine is DataEngine
+    assert CoreDataError is DataError
+    assert legacy_engine is engine
+    assert legacy_model is model
+    assert legacy_store is store
+    assert legacy_research is research
+    assert legacy_demo is demo
+    assert legacy_ftshare is ftshare
+
+
 def test_readme_example_is_self_contained(engine):
     example = Path(__file__).resolve().parents[1] / "examples" / "filings.json"
     assert engine.load(example)["inserted"] == 2
