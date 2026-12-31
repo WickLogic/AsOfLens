@@ -83,7 +83,10 @@ class DataEngine(Store):
             WHERE {where} AND {cond}
             QUALIFY row_number() OVER (
                 PARTITION BY source, {keys}
-                ORDER BY {visible_at} DESC, version DESC, ingested_at DESC
+                ORDER BY published_at DESC,
+                         COALESCE(effective_at, published_at) DESC,
+                         version DESC,
+                         ingested_at DESC
             )=1 ORDER BY {keys}
         """,
             args,

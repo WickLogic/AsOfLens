@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from ..core import UTC, DataError
 from ..datasets.model import KEYS, SCHEMAS, normalize
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
  key TEXT PRIMARY KEY, value TEXT NOT NULL
@@ -38,8 +38,7 @@ CREATE TABLE IF NOT EXISTS raw_checksums (
 CREATE TABLE IF NOT EXISTS revisions (
  dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
  version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
- PRIMARY KEY (dataset, identity, version),
- UNIQUE (dataset, identity, published, fingerprint)
+ PRIMARY KEY (dataset, identity, version)
 );
 """
 
@@ -65,7 +64,8 @@ def check_balance(db, fresh):
     for source, sym, period in affected:
         history = db.execute(
             """
-            SELECT COALESCE(effective_at, published_at) AS visible_at, metric, value
+            SELECT published_at, COALESCE(effective_at, published_at) AS visible_at,
+                   metric, value, version
             FROM reports
             WHERE statement='balance' AND source=? AND symbol=? AND report_date=?
             ORDER BY visible_at, version
@@ -73,13 +73,19 @@ def check_balance(db, fresh):
             [source, sym, period],
         ).fetchall()
         snapshot = {}
-        for ts, metric, value in history:
-            snapshot.setdefault(ts, {})[metric] = value
+        for published, ts, metric, value, version in history:
+            ranks = snapshot.setdefault(ts, {})
+            rank = (published, ts, version)
+            if metric not in ranks or rank > ranks[metric][:3]:
+                ranks[metric] = (*rank, value)
         state = {}
         for changed in snapshot.values():
-            state.update(changed)
+            for metric, candidate in changed.items():
+                current = state.get(metric)
+                if current is None or candidate[:3] > current[:3]:
+                    state[metric] = candidate
             if len(state) == 3 and abs(
-                state["assets"] - state["liabilities"] - state["equity"]
+                state["assets"][3] - state["liabilities"][3] - state["equity"][3]
             ) > Decimal("0.01"):
                 raise DataError(f"{sym} {period} 资产负债表不平衡")
 
@@ -145,8 +151,7 @@ class Store:
                         CREATE TABLE revisions (
                          dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
                          version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
-                         PRIMARY KEY (dataset, identity, version),
-                         UNIQUE (dataset, identity, published, fingerprint)
+                         PRIMARY KEY (dataset, identity, version)
                         )
                         """
                     )
@@ -162,6 +167,36 @@ class Store:
                 self.log.execute(
                     "INSERT INTO schema_meta VALUES ('schema_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(SCHEMA_VERSION),),
+                )
+                self.log.commit()
+            except Exception:
+                self.log.rollback()
+                raise
+        elif version == 2:
+            self.log.execute("BEGIN IMMEDIATE")
+            try:
+                self.log.execute("ALTER TABLE revisions RENAME TO revisions_v2")
+                self.log.execute(
+                    """
+                    CREATE TABLE revisions (
+                     dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
+                     version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
+                     PRIMARY KEY (dataset, identity, version)
+                    )
+                    """
+                )
+                self.log.execute(
+                    """
+                    INSERT INTO revisions
+                        (dataset, identity, published, fingerprint, version, batch_id, effective_at)
+                    SELECT dataset, identity, published, fingerprint, version, batch_id, effective_at
+                    FROM revisions_v2
+                    """
+                )
+                self.log.execute("DROP TABLE revisions_v2")
+                self.log.execute(
+                    "UPDATE schema_meta SET value=? WHERE key='schema_version'",
                     (str(SCHEMA_VERSION),),
                 )
                 self.log.commit()
@@ -285,23 +320,24 @@ class Store:
                     fp = hashlib.sha256(encode(canonical).encode()).hexdigest()
                     candidates.append((pos, key, pub, fp, dict(r, batch_id=run, ingested_at=started)))
                 identities = sorted({key for _, key, _, _, _ in candidates})
-                fingerprints = set()
+                latest = {}
                 revised = set()
                 versions = {}
                 for group in chunks(identities):
                     marks = ", ".join("?" for _ in group)
                     rows = log.execute(
                         f"""SELECT identity, published, fingerprint, version FROM revisions
-                        WHERE dataset=? AND identity IN ({marks})""",
+                        WHERE dataset=? AND identity IN ({marks})
+                        ORDER BY version DESC""",
                         [kind, *group],
                     )
                     for identity, published, fingerprint, version in rows:
-                        fingerprints.add((identity, published, fingerprint))
+                        latest.setdefault((identity, published), fingerprint)
                         revised.add((identity, published))
                         versions[identity] = max(version, versions.get(identity, 0))
                 pending = []
                 for pos, key, pub, fp, row in candidates:
-                    if (key, pub, fp) in fingerprints:
+                    if latest.get((key, pub)) == fp:
                         skipped += 1
                         continue
                     version = versions.get(key, 0) + 1
@@ -310,7 +346,7 @@ class Store:
                     row["effective_at"] = effective
                     if effective > row["available_at"]:
                         row["available_at"] = effective
-                    fingerprints.add((key, pub, fp))
+                    latest[key, pub] = fp
                     revised.add((key, pub))
                     pending.append((kind, key, pub, fp, version, run, effective.isoformat()))
                     new.setdefault(kind, []).append(dict(row, version=version))
