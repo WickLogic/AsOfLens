@@ -29,8 +29,8 @@ dev = ["pytest>=8", "ruff>=0.11,<1"]
 [project.scripts]
 asoflens = "asoflens.cli:main"
 
-[tool.setuptools]
-packages = ["asoflens"]
+[tool.setuptools.packages.find]
+include = ["asoflens*"]
 
 [project.urls]
 Repository = "https://github.com/WickLogic/AsOfLens"

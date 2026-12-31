@@ -21,6 +21,13 @@ uv run --no-sync asoflens --home data/demo demo
 `uv lock --check`。不要提交 `.venv`。仍可使用 `pip install -e ".[test]"` 运行测试，但它只用于兼容
 已有环境，不是贡献者的标准流程。
 
+## 代码结构
+
+`asoflens/core/` 提供代码、时间和异常等基础类型，`datasets/` 定义数据集结构与校验，
+`storage/` 管理本地写入和审计，`query/` 提供时点查询，`sources/ftshare/` 包含 FTShare 适配器。
+公开命令行入口仍为 `asoflens/cli.py`。旧模块路径保留为兼容别名，外部可继续使用
+`from asoflens import DataEngine`。
+
 ## 财务数据和时间
 
 - 用能手算复核的虚构数值构造案例。请勿提交个人持仓、交易记录、密钥、供应商原始响应或无再分发许可的数据。

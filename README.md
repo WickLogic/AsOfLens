@@ -108,10 +108,15 @@ with DataEngine("data/research") as db:
 
 | 模式 | 记录进入视野的条件 | 适用问题 |
 | --- | --- | --- |
-| `public`（默认） | `published_at` 不晚于研究截止时间 | 按现有证据，那时公开了什么 |
+| `public`（默认） | `effective_at` 不晚于研究截止时间 | 按现有证据，那时公开了什么 |
 | `system` | 还要求 `available_at` 和本地批次 `committed_at` 都不晚于截止时间 | 当时本机实际能用什么 |
 
-先按时间过滤，再按来源和业务键取最新公开版本。事后补录的历史记录在 `public` 回放中可以出现，早于本地入库的 `system` 快照则可能为空。版本号只表示入库顺序。源头缺失的历史修订无法靠引擎恢复。快照内各模块读取同一批已提交文件。
+`effective_at` 通常等于 `published_at`。同一来源、业务键和公开时点的内容若事后改变，原版本保留，改正内容从本机观察到的时间起生效。先按时间过滤，再按来源和业务键取最新可见版本。明确给出新公开时点的迟到记录仍可在 `public` 回放中回填，早于本地入库的 `system` 快照则可能为空。版本号只表示入库顺序。源头缺失的历史修订无法靠引擎恢复。快照内各模块读取同一批已提交文件。
+
+财报查询默认使用 `published_at` 对应的严格时点。导入记录可额外提供 `estimated_published_at`；
+`financials` 和 `report_snapshot` 可传 `time_basis="estimated"`，`snapshot` 可传
+`report_time_basis="estimated"`，命令行快照可传 `--report-time-basis estimated`，显式切换到估计时点。
+没有估计时间的记录仍回退到严格时点，修正记录不会因估计时间提前进入历史。
 
 ## 导入自有数据
 
@@ -121,7 +126,7 @@ python -m asoflens --home data/example load examples/filings.json
 python -m asoflens --home data/example snapshot 999001.SH --as-of "2026-04-24 20:00"
 ```
 
-文件是 UTF-8 JSON 对象，键为数据集名，值为记录数组。可把多张表放在同一批次。见[模拟财报样本](examples/filings.json)和[字段、类型与业务键](asoflens/model.py)。每条记录都需要 `source`、`source_record_id`、`published_at`，可选 `available_at` 默认为披露时间。证券代码须带市场，支持 `600519.SH`、`SH600519`、`600519.XSHG` 等格式。金额建议用十进制字符串。
+文件是 UTF-8 JSON 对象，键为数据集名，值为记录数组。可把多张表放在同一批次。见[模拟财报样本](examples/filings.json)和[字段、类型与业务键](asoflens/datasets/model.py)。每条记录都需要 `source`、`source_record_id`、`published_at`，可选 `available_at` 默认为披露时间。证券代码须带市场，支持 `600519.SH`、`SH600519`、`600519.XSHG` 等格式。金额建议用十进制字符串。
 
 | 数据集 | 字段和约定 |
 | --- | --- |
@@ -129,7 +134,7 @@ python -m asoflens --home data/example snapshot 999001.SH --as-of "2026-04-24 20
 | `calendar` | `market, trade_date, is_open`。当前支持 CN，闭市日也需要记录 |
 | `bars` | `symbol, asset, trade_date, open, high, low, close`。价格最多 6 位小数。可选 `volume, volume_unit` 成对出现，单位为股、手或指数原生单位 |
 | `adjust_factors` | `symbol, trade_date, factor`。因子为正数，最多 12 位小数 |
-| `reports` | `symbol, report_date, statement, metric, value, announcement_id`，可选 `prior_year`。合并口径，以元计到分，利润和现金流为年初至报告期末累计，资产负债为期末存量 |
+| `reports` | `symbol, report_date, statement, metric, value, announcement_id`，可选 `prior_year, estimated_published_at`。合并口径，以元计到分，利润和现金流为年初至报告期末累计，资产负债为期末存量 |
 | `announcements` | `symbol, announcement_id, title, url`，可选 `pages`。通过公告编号关联报表 |
 | `sentiment` | `symbol, prediction_date, status, time_basis`。`ok` 要求整数 `sentiment_index`（−2 至 2）和 `confidence`（0 至 2），可加 `reasoning, price_context`。`no_record` 禁止填写分数。时间依据取 `published` 或 `observed` |
 
@@ -158,7 +163,9 @@ python -m asoflens --home data/research runs
 | `data/raw/<批次>.json` | 保存新增批次的输入或解析后的接口数据及请求参数，密钥只在请求头内 |
 | `data/parquet/<数据集>/<批次>.parquet` | 追加式列式存储，DuckDB 在内存中查询 SQLite 已提交的分片清单 |
 
-相同来源、业务键、公开时点以及归一化内容只写一次。同一时点内容冲突会拒绝整批，更正应使用有证据的更正公开时间。价格范围、成交量、收盘时刻、有效报告期和数值精度都在入库前检查。资产、负债、权益齐全时逐版检查平衡，容差 0.01 元。文件异常用 `audit` 定位，导入拒绝用 `runs` 查看批次、行号及原因。`audit` 统计的是版本行数，校验失败时退出码为 1，命令执行错误时为 2。
+目录库记录 Schema 版本。打开旧目录时迁移表结构，查询会按列名合并旧 Parquet，并为新增字段补空值；遇到更新版本的目录库会拒绝打开。
+
+相同来源、业务键、公开时点以及归一化内容只写一次。同一公开时点内容变化时追加新版本，从本机观察时刻生效，不覆盖原记录。价格范围、成交量、收盘时刻、有效报告期和数值精度都在入库前检查。资产、负债、权益齐全时逐版检查平衡，容差 0.01 元。文件异常用 `audit` 定位，导入拒绝用 `runs` 查看批次、行号及原因。`audit` 统计的是版本行数，校验失败时退出码为 1，命令执行错误时为 2。
 
 备份前停止写入，整体复制数据目录。每个线程或进程新建自己的引擎连接。未提交分片不会被查询读取。大规模部署前仍需做全市场压力测试、文件合并和备份恢复演练。
 
