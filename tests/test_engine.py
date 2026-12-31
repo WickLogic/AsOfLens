@@ -185,6 +185,62 @@ def test_changed_edition_is_appended_at_observation(engine, monkeypatch):
     }
 
 
+def test_reverting_to_historical_value_appends_new_edition(engine, monkeypatch):
+    report = sample()["reports"][0]
+    changed = dict(report, value="200")
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-01 09:00"))
+    engine.ingest({"reports": [report]})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-02 09:00"))
+    engine.ingest({"reports": [changed]})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-03 09:00"))
+    reverted = engine.ingest({"reports": [report]})
+
+    assert reverted["inserted"] == 1
+    assert reverted["skipped"] == 0
+    latest = engine.financials(CODE, "2025-11-03 09:00")
+    assert latest.value.iloc[0] == D(report["value"])
+    assert latest.version.iloc[0] == 3
+    assert engine.audit()["rows"]["reports"] == 3
+    assert engine.ingest({"reports": [report]})["skipped"] == 1
+
+
+def test_old_publication_revision_does_not_override_newer_publication(engine, monkeypatch):
+    old = sample()["reports"][0]
+    newer = dict(old, value="200", published_at="2025-11-10 18:00")
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-01 09:00"))
+    engine.ingest({"reports": [old]})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-11 09:00"))
+    engine.ingest({"reports": [newer]})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-20 09:00"))
+    engine.ingest({"reports": [dict(old, value="110")]})
+
+    latest = engine.financials(CODE, "2025-11-20 09:00")
+    assert latest.value.iloc[0] == D("200")
+    assert latest.published_at.iloc[0] == instant(newer["published_at"], cutoff=False)
+    old_revision = engine.financials(CODE, "2025-11-20 09:00", time_basis="estimated")
+    assert old_revision.value.iloc[0] == D("200")
+
+
+def test_balance_check_ignores_superseded_publication_revisions(engine, monkeypatch):
+    rows = [row for row in sample()["reports"] if row["statement"] == "balance"][:3]
+    newer_values = {"assets": "800", "liabilities": "500", "equity": "300"}
+    newer = [
+        dict(row, value=newer_values[row["metric"]], published_at="2025-11-10 18:00")
+        for row in rows
+    ]
+    assets = next(row for row in rows if row["metric"] == "assets")
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-01 09:00"))
+    engine.ingest({"reports": rows})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-11 09:00"))
+    engine.ingest({"reports": newer})
+    monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-20 09:00"))
+    result = engine.ingest({"reports": [dict(assets, value="999")]})
+
+    assert result["inserted"] == 1
+    selected = engine.financials(CODE, statement="balance", as_of="2025-11-20 09:00")
+    assert selected.set_index("metric").loc["assets", "value"] == D("800")
+
+
 def test_bar_correction_does_not_reject_overlap(engine, monkeypatch):
     bar = sample()["bars"][0]
     monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-12-15 16:00"))
@@ -321,11 +377,43 @@ def test_legacy_catalog_and_parquet_migrate_by_name(tmp_path):
         )
 
     with DataEngine(home) as migrated:
-        assert migrated.schema_version == 2
+        assert migrated.schema_version == 3
         assert migrated.financials(CODE, "2025-10-31").value.iloc[0] == D(report["value"])
         assert migrated.log.execute("SELECT schema_version FROM parts").fetchone()[0] == 1
         assert migrated.log.execute("SELECT effective_at FROM revisions").fetchone()[0]
         assert migrated.ingest({"reports": [report]})["skipped"] == 1
+
+
+def test_v2_catalog_migration_allows_reverting_to_historical_value(tmp_path):
+    home = tmp_path / "v2"
+    report = sample()["reports"][0]
+    with DataEngine(home) as engine:
+        engine.ingest({"reports": [report]})
+    with sqlite3.connect(home / "catalog.sqlite") as log:
+        log.executescript(
+            """
+            ALTER TABLE revisions RENAME TO revisions_v3;
+            CREATE TABLE revisions (
+             dataset TEXT, identity TEXT, published TEXT, fingerprint TEXT,
+             version INTEGER, batch_id TEXT, effective_at TEXT NOT NULL,
+             PRIMARY KEY (dataset, identity, version),
+             UNIQUE (dataset, identity, published, fingerprint)
+            );
+            INSERT INTO revisions
+                (dataset, identity, published, fingerprint, version, batch_id, effective_at)
+            SELECT dataset, identity, published, fingerprint, version, batch_id, effective_at
+            FROM revisions_v3;
+            DROP TABLE revisions_v3;
+            UPDATE schema_meta SET value='2' WHERE key='schema_version';
+            """
+        )
+
+    with DataEngine(home) as migrated:
+        assert migrated.schema_version == 3
+        migrated.ingest({"reports": [dict(report, value="200")]})
+        reverted = migrated.ingest({"reports": [report]})
+        assert reverted["inserted"] == 1
+        assert migrated.financials(CODE).version.iloc[0] == 3
 
 
 def test_newer_catalog_is_rejected(engine):
