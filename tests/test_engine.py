@@ -225,8 +225,7 @@ def test_balance_check_ignores_superseded_publication_revisions(engine, monkeypa
     rows = [row for row in sample()["reports"] if row["statement"] == "balance"][:3]
     newer_values = {"assets": "800", "liabilities": "500", "equity": "300"}
     newer = [
-        dict(row, value=newer_values[row["metric"]], published_at="2025-11-10 18:00")
-        for row in rows
+        dict(row, value=newer_values[row["metric"]], published_at="2025-11-10 18:00") for row in rows
     ]
     assets = next(row for row in rows if row["metric"] == "assets")
     monkeypatch.setattr("asoflens.store.now", lambda: instant("2025-11-01 09:00"))
