@@ -83,7 +83,7 @@ with DataEngine("data/demo") as db:
 - `research.cashflow` 按元分解经营现金流净额同比变化。销售收现和存款流入按本期减同期，存放央行及同业款项流出反向计算，余项为算术残差。缺少指定字段时返回 `incomplete` 和缺项清单。这些明细适用于有相关业务的合并报表，请按实际披露口径使用。计算版本见 `research.version`，输入记录及批次见 `metrics`。
 - `financials`、`announcements`、`sentiment`、`prices`、`sessions` 和 `universe` 返回 pandas 表。`universe` 只按当时可见的上市和退市日筛选，未覆盖 ST、停牌或历史指数成分。`prices` 默认以查询结束日为截止时间，其他方法默认当前时刻。
 - `prices(..., adjust="forward")` 以区间内最后一根可见日线的因子为锚，`backward` 以第一根为锚。价格乘当日因子再除以锚点因子。日线缺因子时会报错。按区间归一的结果不适合直接拼接。
-- `coverage` 区分未知日历、开市无行情、闭市有行情。停牌和未上市都可能表现为缺行情。`event_returns` 处理盘外公告，默认 1、5、20 个交易日。状态包括 `ok`、`pending`、`missing_bar`、`unknown_calendar`。缺数据不会顺延，也不会把缺失填成零。
+- `coverage` 区分未知日历、开市无行情、停牌无行情和闭市有行情。仍无法归类的停牌或未上市缺项会保留为 `missing_bars`。`event_returns` 处理盘外公告，默认 1、5、20 个交易日。状态包括 `ok`、`pending`、`missing_bar`、`unknown_calendar`。缺数据不会顺延，也不会把缺失填成零。
 - 同一个数据集存在多个来源时，请显式选源。命令行可传 `--price-source demo` 和 `--calendar-source demo`，快照也可指定 `--report-source`、`--announcement-source` 和 `--sentiment-source`。
 
 ### 全市场截面
@@ -134,26 +134,36 @@ python -m asoflens --home data/example snapshot 999001.SH --as-of "2026-04-24 20
 | `calendar` | `market, trade_date, is_open`。当前支持 CN，闭市日也需要记录 |
 | `bars` | `symbol, asset, trade_date, open, high, low, close`。价格最多 6 位小数。可选 `volume, volume_unit` 成对出现，单位为股、手或指数原生单位 |
 | `adjust_factors` | `symbol, trade_date, factor`。因子为正数，最多 12 位小数 |
-| `reports` | `symbol, report_date, statement, metric, value, announcement_id`，可选 `prior_year, estimated_published_at`。合并口径，以元计到分，利润和现金流为年初至报告期末累计，资产负债为期末存量 |
+| `reports` | `symbol, report_date, statement, metric, value, announcement_id`，可选 `prior_year, report_form_type, estimated_published_at`。合并口径，以元计到分，利润和现金流为年初至报告期末累计，资产负债为期末存量；`report_form_type` 保留来源的调整/未调整标记 |
 | `announcements` | `symbol, announcement_id, title, url`，可选 `pages`。通过公告编号关联报表 |
+| `suspensions` | `symbol, trade_date, suspension_type, suspend_time`，可选 `resume_time, reason`。停牌类型取 `pre-market`、`intra-day` 或 `full-day` |
 | `sentiment` | `symbol, prediction_date, status, time_basis`。`ok` 要求整数 `sentiment_index`（−2 至 2）和 `confidence`（0 至 2），可加 `reasoning, price_context`。`no_record` 禁止填写分数。时间依据取 `published` 或 `observed` |
 
-`revenue` 对应营业收入，`total_revenue` 对应营业总收入。`parent_profit` 是归母净利润，`parent_ex_items` 是扣非归母净利润。导入方负责核对主体、单位、合并范围和报告期。示例只收录三张表的选定字段，暂未实现 PDF 自动提取、财报和公告的在线同步。
+`revenue` 对应营业收入，`total_revenue` 对应营业总收入。`parent_profit` 是归母净利润，`parent_ex_items` 是扣非归母净利润。导入方负责核对主体、单位、合并范围和报告期。示例只收录三张表的选定字段，暂未实现 PDF 自动提取和公告在线同步。
 
 ## 可选的 FTShare 同步
 
-本机进程可读取环境变量 `FTSHARE_API_KEY` 时才会发起请求。请使用自己的密钥管理方式，勿把密钥放进命令行、项目、原始数据或聊天记录。运行前确认账户权限和数据本地留存范围。
+本机进程可读取环境变量 `FTSHARE_API_KEY` 时才会发起请求。默认网关为
+`https://ftai.chat/ftshare-gateway`，可通过 `FTSHARE_BASE_URL` 覆盖。`FTSHARE_RATE_LIMIT`
+设置每秒请求上限，默认保守值为 8；设置 `FTSHARE_TRUST_ENV=0` 可让请求跳过系统
+`HTTP_PROXY` / `HTTPS_PROXY` 等代理环境变量。请使用自己的密钥管理方式，勿把密钥放进
+命令行、项目、原始数据或聊天记录。运行前确认账户权限和数据本地留存范围。
 
 ```powershell
 python -m asoflens --home data/research sync 600519.SH 2026-04-09 2026-04-27
 python -m asoflens --home data/research sync 000300.SH 2026-04-09 2026-04-27 --asset index
+python -m asoflens --home data/research sync-market 2026-04-09 2026-04-27
+python -m asoflens --home data/research sync-reports 2025 annual --code 600519.SH
 python -m asoflens --home data/research sync-sentiment 600519.SH 2026-04-16 2026-04-27
 python -m asoflens --home data/research runs
 ```
 
-- [股票](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/stock-candlesticks/SKILL.md)、[指数](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/index-candlesticks/SKILL.md)和[日历](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/trading-calendar/SKILL.md)按最多 90 个自然日分批提交。只请求已收盘区间的不复权日线，默认回看最后 5 个自然日。`--overlap 0` 只补缺口。网络暂时失败、429 和部分 5xx 最多重试两次。窗口失败后保留此前已提交批次，重新执行原命令即可。整段有交易日却没有行情会报错，需检查上市区间、停牌或权限。
+- [股票](https://ftai.chat/ftshare-gateway/doc/pages/owq0364i.md)、[指数](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/index-candlesticks/SKILL.md)和[日历](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/trading-calendar/SKILL.md)按最多 90 个自然日分批提交。只请求已收盘区间的不复权日线，默认回看最后 5 个自然日。`--overlap 0` 只补缺口。网络暂时失败、429 和部分 5xx 最多重试两次，全部请求和重试都受频率上限约束。窗口失败后保留此前已提交批次，重新执行原命令即可。整段有交易日却没有行情会报错，需检查上市区间、停牌或权限。
+- `sync-market` 按交易日拉取[历史股票截面](https://ftai.chat/ftshare-gateway/doc/pages/jmcwf10j.md)、[复权因子](https://ftai.chat/ftshare-gateway/doc/pages/1eu6rgc8.md)和[停牌列表](https://ftai.chat/ftshare-gateway/doc/pages/e42u4fqk.md)。当前接口的日截面与停牌最大为 200 条/页，复权因子最大为 2000 条/页。每个交易日先完成全部分页，再以单批原子入库；已成功日以后自动跳过。某日失败时只保留前面已完成日期，重跑即可续传，传 `--force` 可重拉已完成日。复权因子接口仍返回部分已换码的旧代码（如 `000022.SZ`），同日股票截面中没有的因子行不入库，代码列在结果的 `unmatched_factor_symbols` 中。证券档案以截面日收盘为披露时间，回补更早日期不会覆盖较新的名称和退市日。
+- 已知限制：北交所股票换用 920 代码后，历史截面中的新代码与旧代码（43/83/87 开头）尚未建立映射，来源也不为旧代码给出退市日。只要同步过换码前的日期，`universe()` 在换码后仍会同时返回新旧两个代码，两段行情历史也分开存放。需要某日实际在交易的股票时，请与当日 `price_snapshot(交易日)` 取交集（停牌股票不在其中）。
+- `sync-reports` 按年份和 `q1/q2/q3/annual` 查询[利润表](https://ftai.chat/ftshare-gateway/doc/pages/dv3kxyb2.md)、[资产负债表](https://ftai.chat/ftshare-gateway/doc/pages/qf2a0ocw.md)和[现金流量表](https://ftai.chat/ftshare-gateway/doc/pages/6ch0qd83.md)。缺省扫描全市场，单次每表 500 条/页；传 `--code` 时只取单票历史并筛选指定报告期。实际披露日期只到日，严格模式从次日 00:00 可见；估计时点按一季报 4/30、半年报 8/31、三季报 10/31、年报次年 4/30 的次日 00:00 计算。接口已优先返回合并调整版本，否则返回合并未调整版本，`report_form_type` 原样保存。历史原版本无法从当前接口恢复。
 - [新闻情绪](https://github.com/FtShare-Lab/FtShare-skill/blob/ad4d684bc5486d257fe4263bf9b1aaadf9bddf0f/ftshare-market-data/sub-skills/ashare-news-sentiment-factors/SKILL.md)按预测日分段，每段最多 31 个自然日。2026-04-17 前的区间列入 `outside_coverage`。查询成功但未返回该日记录时标为 `no_record`，这也可能是非交易日。零分保留为数字 0。接口缺少逐条公开时刻，首次获取或内容更改时以本机观察时刻作为可见时间，标为 `observed`。因此今天回填的情绪不会出现在更早的历史快照中。重复抓取相同内容保留原时间。权限错误、响应异常和分页缺失会报错。
-- 适配器已做离线模拟测试，尚未用真实账户联调。样例没有填充模拟情绪或复权因子。实际响应、历史修订和数据延迟仍需核对。
+- 单票日线、全市场同步和财报同步已用真实账户做过小范围联调，情绪接口尚未联调。样例没有填充模拟情绪或复权因子。实际响应、历史修订和数据延迟仍需核对。
 
 ## 存储和核对
 

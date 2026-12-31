@@ -420,6 +420,15 @@ class Store:
         )
         return [dict(row) for row in rows]
 
+    def has_committed_run(self, label):
+        return (
+            self.log.execute(
+                "SELECT 1 FROM ingestion_runs WHERE label=? AND status='committed' LIMIT 1",
+                (label,),
+            ).fetchone()
+            is not None
+        )
+
     def audit(self):
         errors, counts = [], {}
         checked = set()

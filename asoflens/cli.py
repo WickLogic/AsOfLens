@@ -11,7 +11,7 @@ import duckdb
 
 from .datasets.demo import replay, sample
 from .query.engine import DataEngine
-from .sources.ftshare import sync, sync_sentiment
+from .sources.ftshare import sync, sync_market, sync_reports, sync_sentiment
 
 
 def parser():
@@ -28,6 +28,15 @@ def parser():
     demo.add_argument("--csv", type=Path, help="另存回放结果到新 CSV 文件")
     load = sub.add_parser("load", help="导入一个 JSON 批次")
     load.add_argument("path", type=Path)
+    market = sub.add_parser("sync-market", help="按交易日同步 FTShare 全市场股票数据")
+    market.add_argument("start")
+    market.add_argument("end")
+    market.add_argument("--force", action="store_true", help="重新拉取已完成日期")
+    reports = sub.add_parser("sync-reports", help="同步 FTShare 单个报告期财务数据")
+    reports.add_argument("year", type=int)
+    reports.add_argument("report_type", choices=["q1", "q2", "q3", "annual"])
+    reports.add_argument("--code", help="仅同步指定股票，缺省同步全市场")
+    reports.add_argument("--force", action="store_true", help="重新拉取已完成报告期")
     for name, help_text in [
         ("sync", "同步 FTShare 行情和交易日历"),
         ("sync-sentiment", "同步 FTShare 新闻情绪"),
@@ -58,6 +67,7 @@ def parser():
             cmd.add_argument("--sentiment-source")
         if name == "coverage":
             cmd.add_argument("--calendar-source")
+            cmd.add_argument("--suspension-source")
     return root
 
 
@@ -140,9 +150,20 @@ def execute(engine, args):
             asset=args.asset,
             source=args.price_source,
             calendar_source=args.calendar_source,
+            suspension_source=args.suspension_source,
         )
     if args.cmd == "sync":
         return sync(engine, args.code, args.start, args.end, asset=args.asset, overlap=args.overlap)
+    if args.cmd == "sync-market":
+        return sync_market(engine, args.start, args.end, force=args.force)
+    if args.cmd == "sync-reports":
+        return sync_reports(
+            engine,
+            args.year,
+            args.report_type,
+            code=args.code,
+            force=args.force,
+        )
     if args.cmd == "sync-sentiment":
         return sync_sentiment(engine, args.code, args.start, args.end)
     raise ValueError("未知子命令")
