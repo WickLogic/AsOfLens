@@ -33,6 +33,7 @@ FIELDS = {
         "value": MONEY,
         "prior_year": MONEY,
         "announcement_id": TEXT,
+        "report_form_type": TEXT,
         "estimated_published_at": TS,
     },
     "announcements": {
@@ -41,6 +42,14 @@ FIELDS = {
         "title": TEXT,
         "url": TEXT,
         "pages": TEXT,
+    },
+    "suspensions": {
+        "symbol": TEXT,
+        "trade_date": DAY,
+        "suspension_type": TEXT,
+        "suspend_time": TEXT,
+        "resume_time": TEXT,
+        "reason": TEXT,
     },
     "sentiment": {
         "symbol": TEXT,
@@ -60,6 +69,7 @@ KEYS = {
     "adjust_factors": ("symbol", "trade_date"),
     "reports": ("symbol", "report_date", "statement", "metric"),
     "announcements": ("symbol", "announcement_id"),
+    "suspensions": ("symbol", "trade_date", "suspension_type", "suspend_time"),
     "sentiment": ("symbol", "prediction_date"),
 }
 META = {
@@ -82,6 +92,7 @@ OPTIONAL = {
     "prior_year",
     "delisted",
     "estimated_published_at",
+    "report_form_type",
     "available_at",
     "volume",
     "volume_unit",
@@ -91,6 +102,9 @@ OPTIONAL = {
     "reasoning",
     "price_context",
     "pages",
+    "suspend_time",
+    "resume_time",
+    "reason",
 }
 
 
@@ -176,6 +190,16 @@ def normalize(kind: str, item: dict) -> dict:
         raise DataError("退市日期早于上市")
     if kind == "calendar" and r["market"] != "CN":
         raise DataError("当前支持 CN 交易日历")
+    if kind == "suspensions":
+        if r["suspension_type"] not in {"pre-market", "intra-day", "full-day"}:
+            raise DataError("停牌类型无效")
+        if any(
+            value and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", value)
+            for value in (r["suspend_time"], r["resume_time"])
+        ):
+            raise DataError("停牌或复牌时间格式无效")
+        if pub.astimezone(CN).date() < r["trade_date"]:
+            raise DataError("停牌记录早于所属交易日")
     if kind == "sentiment":
         if r["time_basis"] not in {"observed", "published"}:
             raise DataError("情绪时间依据须为 observed 或 published")

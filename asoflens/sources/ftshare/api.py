@@ -1,54 +1,138 @@
 """FtShare daily bars, including the index and CN trading calendar. No API key on disk."""
 
+import math
 import os
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
+from threading import Lock
+from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from ...core import CN, DataError, close_time, day, symbol
 from ...datasets.model import normalize
 from ...query.engine import _span
 from ...storage.store import now
 
-BASE = "https://market.ft.tech/gateway/api/{version}/market/data/"
+BASE = "https://ftai.chat/ftshare-gateway"
 NEWS = "ashare-news-sentiment-factors"
 NEWS_START = day("2026-04-17")
 WINDOW = 90
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+HISTORY = "stock-history-list"
+ADJUST_FACTOR = "stock-adjust-factor"
+SUSPENSION = "suspension-list"
+MARKET_PAGE_SIZE = 200
+FACTOR_PAGE_SIZE = 2000
+REPORT_PAGE_SIZE = 500
+REPORT_ENDPOINTS = {
+    "income": "finance/income",
+    "balance": "finance/balance",
+    "cashflow": "finance/cashflow",
+}
+REPORT_FIELDS = {
+    "income": {
+        "total_revenue": "t_revenue",
+        "net_profit": "n_profit",
+        "parent_profit": "parcomp_n_profit",
+    },
+    "balance": {
+        "assets": "t_assets",
+        "liabilities": "t_liability",
+        "equity": "t_equity",
+    },
+    "cashflow": {
+        "operating_cashflow": "net_oper_cash_flow",
+        "sales_cash": "goods_sale_render_service_cash",
+    },
+}
+
+
+def _env_flag(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise DataError(f"{name} 只接受 true/false")
 
 
 class FtShare:
-    def __init__(self):
+    def __init__(self, *, base_url=None, trust_env=None, rate_limit=None):
         self.key = os.environ.get("FTSHARE_API_KEY", "").strip()
         if not self.key:
             raise DataError("未设置 FTSHARE_API_KEY；离线试用请运行 demo")
+        self.base_url = (base_url or os.environ.get("FTSHARE_BASE_URL", BASE)).strip().rstrip("/")
+        parsed = urlsplit(self.base_url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise DataError("FTSHARE_BASE_URL 须为不带查询参数的 HTTP(S) 地址")
+        if trust_env is None:
+            trust_env = _env_flag("FTSHARE_TRUST_ENV", True)
+        if type(trust_env) is not bool:
+            raise DataError("trust_env 须为布尔值")
+        if rate_limit is None:
+            rate_limit = os.environ.get("FTSHARE_RATE_LIMIT", "8")
+        try:
+            self.rate_limit = float(rate_limit)
+        except (TypeError, ValueError):
+            raise DataError("FTSHARE_RATE_LIMIT 须为正数") from None
+        if not math.isfinite(self.rate_limit) or self.rate_limit <= 0:
+            raise DataError("FTSHARE_RATE_LIMIT 须为正数")
+        self._interval = 1 / self.rate_limit
+        self._next_request_at = 0.0
+        self._pace_lock = Lock()
         self.session = requests.Session()
-        retry = Retry(
-            total=2,
-            backoff_factor=0.5,
-            allowed_methods=["GET"],
-            status_forcelist=[429, 500, 502, 503, 504],
-            raise_on_status=False,
-        )
-        self.session.mount("https://", HTTPAdapter(max_retries=retry))
+        self.session.trust_env = trust_env
+
+    def _wait_for_slot(self):
+        with self._pace_lock:
+            now = monotonic()
+            slot = max(now, self._next_request_at)
+            delay = slot - now
+            if delay:
+                sleep(delay)
+            self._next_request_at = slot + self._interval
+
+    def _request(self, url, params):
+        for attempt in range(3):
+            self._wait_for_slot()
+            try:
+                response = self.session.get(
+                    url,
+                    headers={"FTSHARE_API_KEY": self.key},
+                    params=params,
+                    timeout=(6, 25),
+                    allow_redirects=False,
+                )
+            except requests.RequestException:
+                if attempt == 2:
+                    raise DataError("FtShare 请求失败，请检查网络") from None
+                sleep(0.5 * 2**attempt)
+                continue
+            if response.status_code not in RETRYABLE_STATUS or attempt == 2:
+                return response
+            sleep(0.5 * 2**attempt)
+        raise AssertionError("FtShare 重试逻辑未返回")
 
     def get(self, endpoint, params):
-        url = BASE.format(version="v3" if endpoint == NEWS else "v1") + endpoint
+        version = "v3" if endpoint == NEWS else "v1"
+        url = f"{self.base_url}/api/{version}/market/data/{endpoint.lstrip('/')}"
         try:
-            res = self.session.get(
-                url,
-                headers={"FTSHARE_API_KEY": self.key},
-                params=params,
-                timeout=(6, 25),
-                allow_redirects=False,
-            )
+            res = self._request(url, params)
             if res.status_code != 200:
                 reason = " 权限或密钥异常" if res.status_code in (401, 403) else ""
                 raise DataError(f"FtShare {endpoint} HTTP {res.status_code}{reason}")
             payload = res.json(parse_float=Decimal)
-        except (requests.RequestException, ValueError) as exc:
+        except ValueError as exc:
             if isinstance(exc, DataError):
                 raise
             raise DataError(f"FtShare {endpoint} 请求失败或响应不是 JSON") from None
@@ -63,7 +147,7 @@ def dates(a, b):
     return [a + timedelta(days=i) for i in range((b - a).days + 1)]
 
 
-def fetch_window(client, sym, asset, start, end):
+def _fetch_calendar(client, start, end):
     cal_params = {
         "market": "cn",
         "start_date": start.strftime("%Y%m%d"),
@@ -91,6 +175,49 @@ def fetch_window(client, sym, asset, start, end):
         }
         for d in dates(start, end)
     ]
+    return cal_params, cal, ordered, cal_rows
+
+
+def _fetch_pages(client, endpoint, params, page_size):
+    records, responses = [], []
+    expected_total = expected_pages = None
+    page = 1
+    while True:
+        payload = client.get(endpoint, {**params, "page": page, "page_size": page_size})
+        if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+            raise DataError(f"FtShare {endpoint} 分页响应格式异常")
+        try:
+            page_num = int(payload["pageNum"])
+            response_size = int(payload["pageSize"])
+            total = int(payload["total"])
+            pages = int(payload["pages"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise DataError(f"FtShare {endpoint} 分页元数据异常") from None
+        if (
+            page_num != page
+            or response_size != page_size
+            or total < 0
+            or pages < 0
+            or len(payload["records"]) > page_size
+        ):
+            raise DataError(f"FtShare {endpoint} 分页元数据不一致")
+        if expected_total is None:
+            expected_total, expected_pages = total, pages
+        elif (total, pages) != (expected_total, expected_pages):
+            raise DataError(f"FtShare {endpoint} 分页过程中结果已变化")
+        records.extend(payload["records"])
+        responses.append(payload)
+        if page >= pages or pages == 0:
+            break
+        page += 1
+    if len(records) != expected_total:
+        raise DataError(f"FtShare {endpoint} 分页记录数量不符")
+    return records, responses
+
+
+def fetch_window(client, sym, asset, start, end):
+    cal_params, cal, ordered, cal_rows = _fetch_calendar(client, start, end)
+    sessions = set(ordered)
     endpoint = asset + "-candlesticks"
     params = {
         "symbol": sym,
@@ -178,6 +305,338 @@ def _download(engine, client, sym, asset, pending):
         runs.append(engine.ingest(batch, label, raw=raw))
         pending.difference_update(dates(low, high))
     return runs
+
+
+def _instruments_as_of(engine, cutoff):
+    rows = engine._snapshot("instruments", "asset=?", ["stock"], as_of=cutoff, source="ftshare")
+    return {row["symbol"]: row for row in rows.to_dict("records")}
+
+
+def _synced_since(engine, trade_date):
+    """First day of the unbroken run of synced days that leads up to trade_date."""
+    first = trade_date
+    while engine.has_committed_run(f"ftshare/market/{first - timedelta(days=1)}"):
+        first -= timedelta(days=1)
+    return first
+
+
+def _market_batch(engine, client, trade_date, cal_rows):
+    observed = now()
+    published = close_time(trade_date)
+    history_params = {"trade_date": trade_date.strftime("%Y%m%d")}
+    history, history_pages = _fetch_pages(client, HISTORY, history_params, MARKET_PAGE_SIZE)
+    factors, factor_pages = _fetch_pages(client, ADJUST_FACTOR, history_params, FACTOR_PAGE_SIZE)
+    suspended, suspension_pages = _fetch_pages(client, SUSPENSION, history_params, MARKET_PAGE_SIZE)
+    if not history:
+        raise DataError(f"{trade_date} FtShare 股票历史截面为空")
+
+    previous = _instruments_as_of(engine, published)
+    since = _synced_since(engine, trade_date)
+    instruments, bars = [], []
+    history_symbols = set()
+    for row in history:
+        if not isinstance(row, dict):
+            raise DataError("FtShare 股票历史记录格式异常")
+        try:
+            trade_day = day(row["trade_date"])
+            sym = symbol(row["symbol"])
+            name = str(row["name"]).strip()
+            status = str(row["status"]).strip()
+        except (KeyError, TypeError, ValueError):
+            raise DataError("FtShare 股票历史记录字段缺失或无效") from None
+        if trade_day != trade_date or not name or sym in history_symbols:
+            raise DataError("FtShare 股票历史记录日期重复或不符")
+        if status not in {"Normal", "Suspended", "Delisted"}:
+            raise DataError(f"{sym} 未知股票状态")
+        history_symbols.add(sym)
+        instrument = {
+            "symbol": sym,
+            "name": name,
+            "asset": "stock",
+            "listed": row.get("listing_date"),
+            "delisted": row.get("delisting_date"),
+            "source": "ftshare",
+            "source_record_id": f"stock-history-list/{sym}",
+        }
+        # The snapshot is point-in-time. Folding a day into an older edition is only safe when
+        # nothing in between is unsynced, or a later backfill could override this day.
+        old = previous.get(sym)
+        unchanged = (
+            old is not None
+            and old["published_at"].astimezone(CN).date() >= since
+            and all(
+                old.get(key) == (day(instrument[key]) if instrument[key] is not None else None)
+                if key in {"listed", "delisted"}
+                else old.get(key) == instrument[key]
+                for key in ("name", "asset", "listed", "delisted")
+            )
+        )
+        instrument["published_at"] = old["published_at"] if unchanged else published
+        instruments.append(instrument)
+        ohlc = [row.get(key) for key in ("open", "high", "low", "close")]
+        if all(value is None for value in ohlc):
+            continue
+        if any(value is None for value in ohlc):
+            raise DataError(f"{sym} 日线 OHLC 部分缺失")
+        volume = row.get("volume")
+        bars.append(
+            {
+                "symbol": sym,
+                "asset": "stock",
+                "trade_date": trade_day,
+                "open": ohlc[0],
+                "high": ohlc[1],
+                "low": ohlc[2],
+                "close": ohlc[3],
+                "volume": volume,
+                "volume_unit": "share" if volume is not None else None,
+                "source": "ftshare",
+                "source_record_id": f"stock-history-list/{sym}/{trade_day}",
+                "published_at": published,
+            }
+        )
+
+    factor_rows, factor_symbols, unmatched_factors = [], set(), []
+    for row in factors:
+        if not isinstance(row, dict):
+            raise DataError("FtShare 复权因子记录格式异常")
+        try:
+            sym = symbol(row["symbol"])
+            trade_day = day(row["trade_date"])
+            value = row.get("ex_adj_factor")
+        except (KeyError, TypeError, ValueError):
+            raise DataError("FtShare 复权因子字段缺失或无效") from None
+        if trade_day != trade_date or sym in factor_symbols:
+            raise DataError("FtShare 复权因子日期重复或不符")
+        factor_symbols.add(sym)
+        # The factor feed keeps retired codes (e.g. 000022.SZ) that the snapshot no longer lists.
+        if sym not in history_symbols:
+            unmatched_factors.append(sym)
+            continue
+        if value is None:
+            continue
+        try:
+            rounded = Decimal(str(value)).quantize(Decimal("0.000000000001"), rounding=ROUND_HALF_UP)
+        except (ValueError, ArithmeticError):
+            raise DataError(f"{sym} 复权因子无效") from None
+        factor_rows.append(
+            {
+                "symbol": sym,
+                "trade_date": trade_day,
+                "factor": rounded,
+                "source": "ftshare",
+                "source_record_id": f"stock-adjust-factor/{sym}/{trade_day}",
+                "published_at": published,
+            }
+        )
+
+    suspension_rows, suspension_keys = [], set()
+    for row in suspended:
+        if not isinstance(row, dict):
+            raise DataError("FtShare 停牌记录格式异常")
+        try:
+            sym = symbol(row["symbol"])
+            kind = str(row["suspension_type"]).strip()
+        except (KeyError, TypeError, ValueError):
+            raise DataError("FtShare 停牌记录字段缺失或无效") from None
+        key = (sym, kind, row.get("suspend_time"))
+        if key in suspension_keys:
+            raise DataError("FtShare 停牌记录重复")
+        if sym not in history_symbols:
+            raise DataError(f"{sym} 停牌记录缺少同日股票截面")
+        suspension_keys.add(key)
+        suspension_rows.append(
+            {
+                "symbol": sym,
+                "trade_date": trade_date,
+                "suspension_type": kind,
+                "suspend_time": row.get("suspend_time"),
+                "resume_time": row.get("resume_time"),
+                "reason": row.get("reason"),
+                "source": "ftshare",
+                "source_record_id": (
+                    f"suspension-list/{sym}/{trade_date}/{kind}/{row.get('suspend_time') or ''}"
+                ),
+                "published_at": published,
+            }
+        )
+    batch = {
+        "calendar": cal_rows,
+        "instruments": instruments,
+        "bars": bars,
+        "adjust_factors": factor_rows,
+        "suspensions": suspension_rows,
+    }
+    raw = {
+        "trade_date": trade_date,
+        "observed_at": observed,
+        "history": history_pages,
+        "adjust_factors": factor_pages,
+        "suspensions": suspension_pages,
+        "unmatched_factor_symbols": sorted(unmatched_factors),
+    }
+    return batch, raw
+
+
+def sync_market(engine, start, end, *, client=None, force=False):
+    """Sync one atomic A-share market snapshot per calendar day."""
+    a, b = _span(start, end)
+    if close_time(b) > now():
+        raise DataError("只同步已收盘日期")
+    owned = client is None
+    if owned:
+        client = FtShare()
+    try:
+        _, calendar, trading_days, calendar_rows = _fetch_calendar(client, a, b)
+        calendar_by_date = {row["trade_date"]: row for row in calendar_rows}
+        trading = set(trading_days)
+        runs, skipped_dates = [], []
+        for trade_date in dates(a, b):
+            label = f"ftshare/market/{trade_date}"
+            if not force and engine.has_committed_run(label):
+                skipped_dates.append(trade_date)
+                continue
+            cal_row = calendar_by_date[trade_date]
+            if trade_date in trading:
+                try:
+                    batch, raw = _market_batch(engine, client, trade_date, [cal_row])
+                except (DataError, ValueError, TypeError, OverflowError, OSError) as exc:
+                    engine.reject(label, "ftshare-market", exc)
+                    raise DataError(f"{label} / {exc}") from None
+            else:
+                batch = {"calendar": [cal_row]}
+                raw = {"trade_date": trade_date, "calendar": calendar}
+            stats = engine.ingest(batch, label, raw=raw)
+            unmatched = raw.get("unmatched_factor_symbols", [])
+            runs.append({"trade_date": trade_date, **stats, "unmatched_factor_symbols": unmatched})
+        return {
+            "runs": runs,
+            "skipped_dates": skipped_dates,
+            "trading_dates": sorted(trading),
+        }
+    finally:
+        if owned:
+            client.session.close()
+
+
+def _report_period(year, report_type):
+    if type(year) is not int or year < 1990 or year > 2100:
+        raise DataError("报告年份须为 1990 到 2100")
+    periods = {
+        "q1": ("03-31", f"{year}-04-30"),
+        "q2": ("06-30", f"{year}-08-31"),
+        "q3": ("09-30", f"{year}-10-31"),
+        "annual": ("12-31", f"{year + 1}-04-30"),
+    }
+    if report_type not in periods:
+        raise DataError("report_type 须为 q1/q2/q3/annual")
+    report_suffix, estimated = periods[report_type]
+    return day(f"{year}-{report_suffix}"), estimated
+
+
+def _fetch_report_items(client, endpoint, params, page_size=REPORT_PAGE_SIZE):
+    records, responses = [], []
+    page = 1
+    paged = "stock_code" not in params
+    expected_items = expected_pages = None
+    while True:
+        request = {**params, "page": page, "page_size": page_size} if paged else params
+        payload = client.get(endpoint, request)
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise DataError(f"FtShare {endpoint} 报表响应格式异常")
+        try:
+            total_items = int(payload["total_items"])
+            total_pages = int(payload["total_pages"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise DataError(f"FtShare {endpoint} 报表分页元数据异常") from None
+        if total_items < 0 or total_pages < 0 or len(payload["items"]) > page_size:
+            raise DataError(f"FtShare {endpoint} 报表分页元数据不一致")
+        if expected_items is None:
+            expected_items, expected_pages = total_items, total_pages
+        elif (total_items, total_pages) != (expected_items, expected_pages):
+            raise DataError(f"FtShare {endpoint} 报表分页过程中结果已变化")
+        records.extend(payload["items"])
+        responses.append(payload)
+        if not paged or page >= total_pages or total_pages == 0:
+            break
+        page += 1
+    if len(records) != expected_items:
+        raise DataError(f"FtShare {endpoint} 报表分页记录数量不符")
+    return records, responses
+
+
+def _report_rows(statement, items, report_date, year, report_type):
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise DataError(f"FtShare {statement} 报表记录格式异常")
+        try:
+            sym = symbol(item["stock_code"])
+            item_year = int(item["year"])
+            item_type = str(item["report_type"]).strip().lower()
+            published = item["publish_date"]
+        except (KeyError, TypeError, ValueError):
+            raise DataError(f"FtShare {statement} 报表记录字段缺失或无效") from None
+        if item_year != year or item_type != report_type:
+            continue
+        if not published:
+            raise DataError(f"{sym} {report_date} 缺少财报发布日期")
+        form_type = item.get("detail_report_type") or item.get("report_form_type")
+        announcement_id = f"ftshare-finance/{sym}/{report_date}"
+        for metric, source_field in REPORT_FIELDS[statement].items():
+            value = item.get(source_field)
+            if value is None:
+                continue
+            rows.append(
+                {
+                    "symbol": sym,
+                    "report_date": report_date,
+                    "statement": statement,
+                    "metric": metric,
+                    "value": value,
+                    "announcement_id": announcement_id,
+                    "report_form_type": form_type,
+                    "estimated_published_at": _report_period(year, report_type)[1],
+                    "source": "ftshare",
+                    "source_record_id": (
+                        f"finance/{statement}/{sym}/{report_date}/{metric}/{form_type or 'unknown'}"
+                    ),
+                    "published_at": published,
+                }
+            )
+    return rows
+
+
+def sync_reports(engine, year, report_type, *, code=None, client=None, force=False):
+    """Sync one A-share report period, optionally for a single symbol."""
+    report_date, _ = _report_period(year, report_type)
+    sym = symbol(code) if code is not None else None
+    scope = sym or "market"
+    label = f"ftshare/reports/{year}/{report_type}/{scope}"
+    if not force and engine.has_committed_run(label):
+        return {"run": None, "skipped": True, "label": label}
+    owned = client is None
+    if owned:
+        client = FtShare()
+    try:
+        params = {"stock_code": sym} if sym else {"year": year, "report_type": report_type}
+        rows, raw = [], {}
+        for statement, endpoint in REPORT_ENDPOINTS.items():
+            try:
+                items, pages = _fetch_report_items(client, endpoint, params)
+                rows.extend(_report_rows(statement, items, report_date, year, report_type))
+            except (DataError, ValueError, TypeError, OverflowError, OSError) as exc:
+                engine.reject(label, "ftshare-reports", exc)
+                raise DataError(f"{label} / {exc}") from None
+            raw[statement] = pages
+        if not rows:
+            engine.reject(label, "ftshare-reports", "报告期无可入库财务科目")
+            raise DataError(f"{label} / 报告期无可入库财务科目")
+        stats = engine.ingest({"reports": rows}, label, raw=raw)
+        return {"run": stats, "skipped": False, "label": label, "report_date": report_date}
+    finally:
+        if owned:
+            client.session.close()
 
 
 def _news_window(client, sym, start, end, previous):

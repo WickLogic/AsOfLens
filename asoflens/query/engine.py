@@ -153,6 +153,26 @@ class DataEngine(Store):
             "announcements", "symbol=?", [symbol(code)], as_of=as_of, mode=mode, source=source
         ).sort_values("published_at")
 
+    def suspensions(
+        self,
+        code,
+        start,
+        end,
+        as_of=None,
+        *,
+        mode="public",
+        source=None,
+    ):
+        a, b = _span(start, end)
+        return self._snapshot(
+            "suspensions",
+            "symbol=? AND trade_date BETWEEN ? AND ?",
+            [symbol(code), a, b],
+            as_of=as_of,
+            mode=mode,
+            source=source,
+        ).sort_values("trade_date")
+
     def sentiment(self, code, as_of=None, *, mode="public", source=None):
         cutoff = _limit(as_of)
         return self._snapshot(
@@ -334,6 +354,7 @@ class DataEngine(Store):
         mode="public",
         source=None,
         calendar_source=None,
+        suspension_source=None,
     ):
         """Distinguish a missing quote (possibly suspended) from an unknown session."""
         a, b = _span(start, end)
@@ -342,15 +363,24 @@ class DataEngine(Store):
         if close_time(b) > cut:
             b -= timedelta(days=1)
         if b < a:
-            return {"unknown_dates": [], "missing_bars": [], "closed_day_bars": []}
+            return {
+                "unknown_dates": [],
+                "missing_bars": [],
+                "suspended_bars": [],
+                "closed_day_bars": [],
+            }
         cal = self.sessions(a, b, as_of=cut, mode=mode, source=calendar_source)
         bars = self.prices(code, a, b, as_of=cut, asset=asset, mode=mode, source=source)
         dates = {a + timedelta(days=i) for i in range((b - a).days + 1)}
         trading = {r.trade_date for r in cal.itertuples() if r.is_open}
         actual = set(bars.trade_date)
+        suspensions = self.suspensions(code, a, b, as_of=cut, mode=mode, source=suspension_source)
+        suspended = set(suspensions.trade_date)
+        missing = trading - actual
         return {
             "unknown_dates": sorted(dates - set(cal.trade_date)),
-            "missing_bars": sorted(trading - actual),
+            "missing_bars": sorted(missing - suspended),
+            "suspended_bars": sorted(missing & suspended),
             "closed_day_bars": sorted((set(cal.trade_date) - trading) & actual),
         }
 
